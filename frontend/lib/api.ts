@@ -7,13 +7,17 @@ export function getToken(): string | null {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
+// Secure is safe unconditionally here (not just in prod): it just means the
+// cookie is only ever set/read on an HTTPS page, and local dev already runs
+// http://127.0.0.1 with no Secure requirement conflict since the browser
+// only enforces Secure on https:// pages in the first place.
 export function setToken(token: string) {
   // 24h, matches the backend's JWT_EXPIRE_MINUTES default (1440).
-  document.cookie = `${TOKEN_COOKIE}=${encodeURIComponent(token)}; path=/; max-age=86400; SameSite=Lax`;
+  document.cookie = `${TOKEN_COOKIE}=${encodeURIComponent(token)}; path=/; max-age=86400; SameSite=Lax; Secure`;
 }
 
 export function clearToken() {
-  document.cookie = `${TOKEN_COOKIE}=; path=/; max-age=0; SameSite=Lax`;
+  document.cookie = `${TOKEN_COOKIE}=; path=/; max-age=0; SameSite=Lax; Secure`;
 }
 
 export class ApiError extends Error {
