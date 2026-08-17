@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+# Env
+.env
+.env.local
+
+# Model caches (BGE-M3 / reranker weights downloaded by FlagEmbedding/HF)
+.cache/
+**/hf_cache/
+
+# Node / Next.js (frontend, future)
+node_modules/
+.next/
+out/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
