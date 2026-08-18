@@ -31,6 +31,11 @@ function LoginForm() {
     }
   }
 
+  function fillDemoCredentials() {
+    setEmail("test@triage.com");
+    setPassword("admin123");
+  }
+
   return (
     <AuthShell title="Sign in" subtitle="Return to your organization's knowledge bases.">
       <form onSubmit={handleSubmit} className="flex flex-col gap-4">
@@ -53,6 +58,9 @@ function LoginForm() {
         {error && <p className="text-sm text-wine">{error}</p>}
         <Button type="submit" disabled={submitting} className="mt-2">
           {submitting ? "Signing in…" : "Sign in"}
+        </Button>
+        <Button type="button" variant="secondary" onClick={fillDemoCredentials}>
+          Use demo credentials
         </Button>
       </form>
     </AuthShell>
