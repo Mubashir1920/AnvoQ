@@ -1,28 +1,62 @@
 """
-BGE-M3 embedder (local) + NVIDIA-hosted reranking NIM, loaded/constructed
-once at app startup and shared between ingestion and query-time embedding
-(build-spec.md §5.1, §9). FlagEmbedding (embedding only) is not async-native
-— callers must wrap those calls in asyncio.to_thread(). The reranker is a
-hosted API call over httpx and is natively async — no to_thread needed.
+BGE-M3 embedder (local) + NVIDIA-hosted reranking NIM, constructed once at
+app startup and shared between ingestion and query-time embedding
+(build-spec.md §5.1, §9). The embedder itself lazy-loads its model weights on
+first use and unloads them again after a period of idleness — see
+EmbeddingService.IDLE_UNLOAD_SECONDS below. FlagEmbedding (embedding only) is
+not async-native — callers must wrap those calls in asyncio.to_thread(). The
+reranker is a hosted API call over httpx and is natively async — no
+to_thread needed.
 """
+
+import gc
+import logging
+import threading
+import time
 
 import httpx
 from FlagEmbedding import BGEM3FlagModel
 
+logger = logging.getLogger(__name__)
+
 EMBED_BATCH_SIZE = 16
+
+# This deployment is checked rarely (demo, not sustained production traffic),
+# and BGE-M3 holds ~3GB resident once loaded — not worth paying that
+# footprint 24/7 for occasional use. The model loads lazily on first use
+# instead of at process startup, and idle_unload() (called periodically from
+# main.py's lifespan) drops it again after a stretch of no requests, trading
+# a few seconds of reload latency on the next request after idle for a low
+# baseline RSS the rest of the time.
+IDLE_UNLOAD_SECONDS = 15 * 60
 
 NVIDIA_RERANK_ENDPOINT = "https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking"
 NVIDIA_RERANK_BATCH_SIZE = 32
 
 
 class EmbeddingService:
-    """Wraps BGE-M3 for dense + sparse embedding of both ingestion chunks and queries."""
+    """Wraps BGE-M3 for dense + sparse embedding of both ingestion chunks and
+    queries. Loaded lazily and unloaded again after idle — see
+    IDLE_UNLOAD_SECONDS above. _lock guards load/unload since embed_batch runs
+    off the event loop via asyncio.to_thread (retriever.py, ingestion.py), so
+    a request thread and the idle-unload background task can race."""
 
     def __init__(self):
-        self.model = BGEM3FlagModel("BAAI/bge-m3", use_fp16=True)
+        self._model: BGEM3FlagModel | None = None
+        self._lock = threading.Lock()
+        self._last_used = time.monotonic()
+
+    def _ensure_loaded(self) -> BGEM3FlagModel:
+        with self._lock:
+            if self._model is None:
+                logger.info("Loading BGE-M3 (first use or reload after idle unload)")
+                self._model = BGEM3FlagModel("BAAI/bge-m3", use_fp16=True)
+            self._last_used = time.monotonic()
+            return self._model
 
     def embed_batch(self, texts: list[str], batch_size: int = EMBED_BATCH_SIZE) -> dict:
-        out = self.model.encode(
+        model = self._ensure_loaded()
+        out = model.encode(
             texts,
             batch_size=batch_size,
             return_dense=True,
@@ -34,6 +68,20 @@ class EmbeddingService:
     def embed_query(self, query: str) -> dict:
         result = self.embed_batch([query], batch_size=1)
         return {"dense": result["dense"][0], "sparse": result["sparse"][0]}
+
+    def idle_unload(self) -> bool:
+        """Drops the model if idle past IDLE_UNLOAD_SECONDS. Safe to call
+        concurrently with an in-flight embed_batch: clearing self._model here
+        doesn't affect a call already holding its own reference via the local
+        `model` variable in _ensure_loaded/embed_batch — Python's refcounting
+        keeps that object alive until the in-flight call finishes with it.
+        Returns True if it actually unloaded something, for logging."""
+        with self._lock:
+            if self._model is not None and time.monotonic() - self._last_used > IDLE_UNLOAD_SECONDS:
+                self._model = None
+                gc.collect()
+                return True
+        return False
 
 
 class RerankerService:
