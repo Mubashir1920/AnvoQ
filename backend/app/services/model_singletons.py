@@ -9,6 +9,7 @@ reranker is a hosted API call over httpx and is natively async — no
 to_thread needed.
 """
 
+import ctypes
 import gc
 import logging
 import threading
@@ -30,7 +31,14 @@ EMBED_BATCH_SIZE = 16
 # baseline RSS the rest of the time.
 IDLE_UNLOAD_SECONDS = 15 * 60
 
-NVIDIA_RERANK_ENDPOINT = "https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking"
+# Endpoint is model-specific on NVIDIA's hosted NIM. The generic
+# .../nvidia/reranking route (and every nv-rerank-qa-mistral-4b* / older
+# llama-3.2-nv-rerankqa endpoint) was retired by NVIDIA in Aug 2026 — they now
+# 404/410. llama-nemotron-rerank-vl-1b-v2 is the current hosted reranker; keep
+# this URL in sync with settings.nvidia_rerank_model if the model changes.
+NVIDIA_RERANK_ENDPOINT = (
+    "https://ai.api.nvidia.com/v1/retrieval/nvidia/llama-nemotron-rerank-vl-1b-v2/reranking"
+)
 NVIDIA_RERANK_BATCH_SIZE = 32
 
 
@@ -86,11 +94,14 @@ class EmbeddingService:
 
 class RerankerService:
     """Cross-encoder reranker — scores (query, chunk) pairs fresh, no KB bias.
-    Backed by NVIDIA's hosted NeMo Retriever reranking NIM rather than a
-    locally-loaded model: query-time reranking is now a network round trip
-    to purpose-built GPU inference instead of a CPU-bound forward pass
-    through bge-reranker-v2-m3 (which took 44-123s locally on this machine
-    for a realistic pool of chunks — see chat latency investigation)."""
+    Backed by NVIDIA's hosted NeMo Retriever reranking NIM
+    (llama-nemotron-rerank-vl-1b-v2) rather than a locally-loaded model:
+    query-time reranking is a network round trip to purpose-built GPU
+    inference instead of a CPU-bound forward pass through bge-reranker-v2-m3
+    (which took 44-123s locally on this machine for a realistic pool of
+    chunks — see chat latency investigation). The model returns a raw logit
+    per passage (see RERANK_SCORE_THRESHOLD in retriever.py), not a
+    probability."""
 
     def __init__(self, http_client: httpx.AsyncClient, api_key: str, model: str):
         self._http = http_client
@@ -111,6 +122,9 @@ class RerankerService:
                     "model": self._model,
                     "query": {"text": query},
                     "passages": [{"text": text} for text in batch],
+                    # Query+passage pairs over the model's token limit are
+                    # trimmed from the passage tail rather than 400ing.
+                    "truncate": "END",
                 },
             )
             response.raise_for_status()

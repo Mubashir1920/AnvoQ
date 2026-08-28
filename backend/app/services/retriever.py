@@ -21,21 +21,24 @@ from app.services.model_singletons import EmbeddingService, RerankerService
 
 PER_KB_TOP_K = 10
 FINAL_TOP_N = 10
-# The reranker (NVIDIA nv-rerank-qa-mistral-4b) returns a raw cross-encoder
-# logit — NOT a calibrated probability. A sigmoid(logit) > 0.5 cutoff was
-# tried first and was wrong: genuinely relevant chunks routinely score
-# negative depending on query phrasing (e.g. "How many leaves are allowed?"
-# against the chunk containing the actual leave-entitlement numbers scored
-# -5.07), so that cutoff silently dropped correct answers. What's actually
-# consistent, measured across ~8 real queries against 2 real KBs: an
-# off-topic/wrong-KB chunk lands below ~-9 (usually -11 to -22), while a
-# genuinely relevant chunk — even loosely phrased, not just near-verbatim
-# matches — lands above ~-6 (observed range -5.07 to +4.96). -6.0 sits in
-# that gap. Recalibrate against real queries/KBs if this lets too much or too
-# little through, and re-check entirely if the reranker model changes — this
-# number is specific to this model's score distribution, not a universal
-# constant.
-RERANK_SCORE_THRESHOLD = -6.0
+# The reranker (NVIDIA llama-nemotron-rerank-vl-1b-v2) returns a raw
+# cross-encoder logit — NOT a calibrated probability. A sigmoid(logit) > 0.5
+# cutoff is wrong: genuinely relevant chunks routinely score negative
+# depending on query phrasing, so that cutoff silently drops correct answers.
+#
+# This model's logit scale is much more compressed than the old
+# nv-rerank-qa-mistral-4b it replaced (that one spread roughly -22..+5, so its
+# threshold was -6.0). Calibrated across a set of HR-policy-style queries
+# against a labelled pool: genuinely relevant chunks — even loosely phrased —
+# land at roughly -3 or above (observed min -2.8), while off-topic / wrong-KB
+# chunks land at -5.3 or below (observed -5.3 to -8.2). -4.0 sits in that gap
+# with margin on both sides.
+#
+# NOTE: calibrated on synthetic HR-style pairs, not the live KBs. Recalibrate
+# against real queries/KBs if this lets too much or too little through, and
+# re-check entirely if the reranker model changes — this number is specific to
+# one model's score distribution, not a universal constant.
+RERANK_SCORE_THRESHOLD = -4.0
 
 
 @dataclass

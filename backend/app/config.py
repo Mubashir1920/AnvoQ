@@ -27,7 +27,10 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-120b"
 
     nvidia_api_key: str
-    nvidia_rerank_model: str = "nv-rerank-qa-mistral-4b:1"
+    # nv-rerank-qa-mistral-4b was deprecated/removed by NVIDIA on 2026-08-24;
+    # llama-nemotron-rerank-vl-1b-v2 is the current hosted reranking NIM. The
+    # "nvidia/" prefix is required — the bare name 404s ("Unknown model").
+    nvidia_rerank_model: str = "nvidia/llama-nemotron-rerank-vl-1b-v2"
 
     session_expire_minutes: int = 1440
 
