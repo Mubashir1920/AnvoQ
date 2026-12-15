@@ -1,0 +1,15 @@
+# Optional: OCR fallback for image-only PDF pages, for local/self-hosted runs.
+#   pip install -r requirements.txt -r requirements-ocr.txt
+# Not installed on Vercel: pymupdf pulls in ~200 MB (onnxruntime + layout
+# models), which exceeds the 500 MB function bundle limit, and the Tesseract
+# binary isn't available on Vercel's runtime. Ingestion skips OCR when these
+# are missing (see OCR_AVAILABLE in app/services/ingestion.py).
+# OCR fallback for image-only PDF pages (scanned pages, embedded photos of
+# text). pytesseract is a wrapper around the Tesseract OCR engine, which is a
+# separate system binary — install it yourself (e.g. `brew install tesseract`,
+# `apt install tesseract-ocr`, or the Windows installer from
+# github.com/UB-Mannheim/tesseract/wiki) and, on Windows, set TESSERACT_CMD in
+# .env if it's not on PATH. PyMuPDF renders pages to images for it; no
+# poppler/system dependency needed for that half.
+pytesseract>=0.3.13
+pymupdf>=1.24

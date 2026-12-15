@@ -22,8 +22,6 @@ from pathlib import Path
 # before llama_index is imported/used; setdefault keeps any explicit value).
 os.environ.setdefault("TIKTOKEN_CACHE_DIR", os.path.join(tempfile.gettempdir(), "tiktoken_cache"))
 
-import pymupdf  # noqa: E402
-import pytesseract  # noqa: E402
 from llama_index.core.node_parser import SentenceSplitter  # noqa: E402
 from llama_index.readers.file import PDFReader  # noqa: E402
 from PIL import Image  # noqa: E402
@@ -71,16 +69,25 @@ OCR_MIN_IMAGE_SIDE = 60
 # decorative photos/art rather than genuine (if short) recovered text.
 OCR_MIN_IMAGE_TEXT_CHARS = 3
 
+# OCR is optional. Its Python deps (pymupdf, pytesseract) live in
+# requirements-ocr.txt, not requirements.txt: pymupdf alone pulls in ~200 MB
+# (onnxruntime + layout models), which pushes the Vercel bundle past its
+# 500 MB limit, and the Tesseract binary isn't available on Vercel anyway.
+# Without OCR, image-only pages contribute no text instead of failing the
+# whole ingestion. Install requirements-ocr.txt + Tesseract to enable it.
+try:
+    import pymupdf
+    import pytesseract
+except ImportError:
+    pymupdf = pytesseract = None
+
 _tesseract_cmd = get_settings().tesseract_cmd
-if _tesseract_cmd:
+if pytesseract is not None and _tesseract_cmd:
     pytesseract.pytesseract.tesseract_cmd = _tesseract_cmd
 
-# The Tesseract binary isn't available on Vercel's runtime, so OCR is
-# optional: without it, image-only pages contribute no text instead of
-# failing the whole ingestion.
-OCR_AVAILABLE = shutil.which(_tesseract_cmd or "tesseract") is not None
+OCR_AVAILABLE = pytesseract is not None and shutil.which(_tesseract_cmd or "tesseract") is not None
 if not OCR_AVAILABLE:
-    logger.warning("Tesseract not found; OCR fallback for image-only PDF content is disabled")
+    logger.warning("OCR unavailable (pymupdf/pytesseract or Tesseract binary missing); image-only PDF content is skipped")
 
 
 async def create_kb_collection(qdrant: AsyncQdrantClient, kb_id: uuid.UUID) -> str:

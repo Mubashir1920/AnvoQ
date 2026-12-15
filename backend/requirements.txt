@@ -27,15 +27,8 @@ llama-index-core>=0.11
 llama-index-readers-file>=0.2
 pypdf>=4.3
 
-# OCR fallback for image-only PDF pages (scanned pages, embedded photos of
-# text). pytesseract is a wrapper around the Tesseract OCR engine, which is a
-# separate system binary — install it yourself (e.g. `brew install tesseract`,
-# `apt install tesseract-ocr`, or the Windows installer from
-# github.com/UB-Mannheim/tesseract/wiki) and, on Windows, set TESSERACT_CMD in
-# .env if it's not on PATH. PyMuPDF renders pages to images for it; no
-# poppler/system dependency needed for that half.
-pytesseract>=0.3.13
-pymupdf>=1.24
+# OCR fallback (pymupdf + pytesseract) is optional and lives in
+# requirements-ocr.txt — see that file for why it's split out.
 
 # Embedding + reranking — both hosted, called over HTTP (no local models):
 # dense embeddings via OpenRouter, reranking via NVIDIA's NeMo Retriever NIM.
