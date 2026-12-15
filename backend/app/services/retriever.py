@@ -4,8 +4,10 @@ prototype. Kept framework-agnostic on purpose (build-spec.md §9): LangChain
 only wraps this via a thin BaseRetriever adapter in chat_chain.py.
 
   1. Fan out to each selected KB's Qdrant collection (parallel)
-  2. Within each KB: dense + sparse search -> RRF fusion, done server-side by
-     Qdrant in a single query_points() call via Prefetch + FusionQuery
+  2. Within each KB: dense (OpenRouter embedding) + sparse (BM25, computed by
+     Qdrant Cloud Inference from the raw query text) search -> RRF fusion,
+     done server-side by Qdrant in a single query_points() call via
+     Prefetch + FusionQuery
   3. Across KBs: pool all candidates -> cross-encoder rerank -> final top-N
   4. Attach {kb_id, kb_name, document_id} to every chunk for citations
 """
@@ -17,7 +19,7 @@ from typing import Any
 from qdrant_client import AsyncQdrantClient
 from qdrant_client import models as qmodels
 
-from app.services.model_singletons import EmbeddingService, RerankerService
+from app.services.model_singletons import SPARSE_MODEL, EmbeddingService, RerankerService
 
 PER_KB_TOP_K = 10
 FINAL_TOP_N = 10
@@ -65,7 +67,8 @@ class KBSearcher:
         self,
         kb_id: str,
         kb_name: str,
-        query_vecs: dict,
+        query: str,
+        query_dense: list[float],
         top_k: int = PER_KB_TOP_K,
     ) -> list[RetrievedChunk]:
         collection = f"kb_{kb_id}"
@@ -74,15 +77,12 @@ class KBSearcher:
             collection_name=collection,
             prefetch=[
                 qmodels.Prefetch(
-                    query=query_vecs["dense"].tolist(),
+                    query=query_dense,
                     using="dense",
                     limit=top_k,
                 ),
                 qmodels.Prefetch(
-                    query=qmodels.SparseVector(
-                        indices=list(query_vecs["sparse"].keys()),
-                        values=list(query_vecs["sparse"].values()),
-                    ),
+                    query=qmodels.Document(text=query, model=SPARSE_MODEL),
                     using="sparse",
                     limit=top_k,
                 ),
@@ -110,10 +110,9 @@ class KBSearcher:
 
 class MultiKBRetriever:
     """Fans out across KBs, pools, reranks, returns final context.
-    embedder/reranker are the shared app-startup singletons. Embedding calls
-    go through asyncio.to_thread since FlagEmbedding is not async-native
-    (build-spec.md §9); reranking is a native async HTTP call (NVIDIA's
-    hosted reranking NIM), so it's awaited directly."""
+    embedder/reranker are the shared app-startup singletons; both are native
+    async HTTP calls to hosted APIs (OpenRouter embeddings, NVIDIA's reranking
+    NIM), so they're awaited directly."""
 
     def __init__(
         self,
@@ -131,9 +130,9 @@ class MultiKBRetriever:
         kbs: list[dict],  # [{"id": ..., "name": ...}, ...]
         final_n: int = FINAL_TOP_N,
     ) -> list[RetrievedChunk]:
-        query_vecs = await asyncio.to_thread(self.embedder.embed_query, query)
+        query_dense = await self.embedder.embed_query(query)
 
-        tasks = [self.searcher.search(kb["id"], kb["name"], query_vecs) for kb in kbs]
+        tasks = [self.searcher.search(kb["id"], kb["name"], query, query_dense) for kb in kbs]
         per_kb_results = await asyncio.gather(*tasks)
 
         pooled: list[RetrievedChunk] = [c for kb_result in per_kb_results for c in kb_result]

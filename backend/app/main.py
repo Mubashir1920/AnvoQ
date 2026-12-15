@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -17,34 +16,22 @@ from app.services.model_singletons import ModelSingletons
 
 logger = logging.getLogger(__name__)
 
-IDLE_UNLOAD_CHECK_SECONDS = 60
-
-
-async def _idle_unload_loop(embedder) -> None:
-    """Background poll, started in lifespan below — periodically drops BGE-M3
-    from memory once it's been idle past model_singletons.IDLE_UNLOAD_SECONDS
-    (see that module for why: this deployment is checked rarely, so the ~3GB
-    the model holds resident isn't worth keeping loaded 24/7)."""
-    while True:
-        await asyncio.sleep(IDLE_UNLOAD_CHECK_SECONDS)
-        if embedder.idle_unload():
-            logger.info("Unloaded BGE-M3 after idle timeout")
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # The reranker's HTTP client is shared for the process lifetime, for
-    # connection pooling against NVIDIA's hosted reranking NIM. BGE-M3 itself
-    # is no longer eagerly loaded here — see EmbeddingService in
-    # model_singletons.py, which loads it lazily on first use instead.
+    # One HTTP client shared for the process lifetime, for connection pooling
+    # against both hosted model APIs (OpenRouter embeddings, NVIDIA reranking
+    # NIM). No model weights are loaded in-process.
     settings = get_settings()
     http_client = httpx.AsyncClient(timeout=30.0)
-    app.state.models = await asyncio.to_thread(
-        ModelSingletons, http_client, settings.nvidia_api_key, settings.nvidia_rerank_model
+    app.state.models = ModelSingletons(
+        http_client,
+        openrouter_api_key=settings.openrouter_api_key,
+        openrouter_embed_model=settings.openrouter_embed_model,
+        nvidia_api_key=settings.nvidia_api_key,
+        nvidia_rerank_model=settings.nvidia_rerank_model,
     )
-    unload_task = asyncio.create_task(_idle_unload_loop(app.state.models.embedder))
     yield
-    unload_task.cancel()
     await http_client.aclose()
 
 

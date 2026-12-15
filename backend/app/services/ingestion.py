@@ -8,6 +8,7 @@ BackgroundTask and track progress on the `documents` row (build-spec.md §5.1).
 
 import asyncio
 import io
+import logging
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -21,10 +22,12 @@ from PIL import Image
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
     Distance,
+    Document as QdrantDocument,
     FieldCondition,
     Filter,
     FilterSelector,
     MatchValue,
+    Modifier,
     PointStruct,
     SparseVectorParams,
     VectorParams,
@@ -34,12 +37,13 @@ from app.config import get_settings
 from app.db.base import async_session_factory
 from app.db.models import Document
 from app.services import storage
-from app.services.model_singletons import EmbeddingService
+from app.services.model_singletons import DENSE_DIM, SPARSE_MODEL, EmbeddingService
+
+logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 512
 CHUNK_OVERLAP = 50
-DENSE_DIM = 1024
-EMBED_BATCH_SIZE = 16
+UPSERT_BATCH_SIZE = 128
 
 # A page with fewer extracted characters than this is treated as image-only
 # (scanned page, embedded photo of a document, etc.) and re-read via OCR.
@@ -66,12 +70,15 @@ if _tesseract_cmd:
 
 async def create_kb_collection(qdrant: AsyncQdrantClient, kb_id: uuid.UUID) -> str:
     """Creates a Qdrant collection for a new KB with two named vectors:
-    'dense' (BGE-M3 dense output) and 'sparse' (BGE-M3 lexical weights)."""
+    'dense' (OpenRouter embedding) and 'sparse' (BM25, computed server-side
+    by Qdrant Cloud Inference). BM25 vectors only carry term frequencies —
+    the IDF modifier is what makes Qdrant weight rare terms higher at query
+    time, so it's required for BM25 to rank sensibly."""
     collection_name = f"kb_{kb_id}"
     await qdrant.create_collection(
         collection_name=collection_name,
         vectors_config={"dense": VectorParams(size=DENSE_DIM, distance=Distance.COSINE)},
-        sparse_vectors_config={"sparse": SparseVectorParams()},
+        sparse_vectors_config={"sparse": SparseVectorParams(modifier=Modifier.IDF)},
     )
     # Required for delete_document_points' filter-delete by document_id —
     # Qdrant rejects filtering on an unindexed payload field.
@@ -179,23 +186,22 @@ async def store_chunks(
     qdrant: AsyncQdrantClient,
     collection_name: str,
     chunks: list[Chunk],
-    embeddings: dict,
+    dense_vectors: list[list[float]],
     org_id: uuid.UUID,
     kb_id: uuid.UUID,
     document_id: uuid.UUID,
     document_title: str,
 ) -> int:
     points = []
-    for chunk, dense_vec, sparse_weights in zip(chunks, embeddings["dense"], embeddings["sparse"]):
+    for chunk, dense_vec in zip(chunks, dense_vectors, strict=True):
         points.append(
             PointStruct(
                 id=str(uuid.uuid4()),
                 vector={
-                    "dense": dense_vec.tolist(),
-                    "sparse": {
-                        "indices": list(sparse_weights.keys()),
-                        "values": list(sparse_weights.values()),
-                    },
+                    "dense": dense_vec,
+                    # Raw text — the Qdrant cluster turns it into a BM25
+                    # sparse vector itself (client has cloud_inference=True).
+                    "sparse": QdrantDocument(text=chunk.text, model=SPARSE_MODEL),
                 },
                 payload={
                     "text": chunk.text,
@@ -208,7 +214,10 @@ async def store_chunks(
             )
         )
 
-    await qdrant.upsert(collection_name=collection_name, points=points)
+    # Batched so a large document doesn't exceed Qdrant's request size limit
+    # (2048-dim dense vectors serialize to ~40KB of JSON per point).
+    for start in range(0, len(points), UPSERT_BATCH_SIZE):
+        await qdrant.upsert(collection_name=collection_name, points=points[start : start + UPSERT_BATCH_SIZE])
     return len(points)
 
 
@@ -259,20 +268,14 @@ async def run_ingestion(
                 await db.commit()
                 return
 
-            all_dense: list = []
-            all_sparse: list = []
-            for i in range(0, len(chunks), EMBED_BATCH_SIZE):
-                batch = chunks[i : i + EMBED_BATCH_SIZE]
-                result = await asyncio.to_thread(embedder.embed_batch, [c.text for c in batch])
-                all_dense.extend(result["dense"])
-                all_sparse.extend(result["sparse"])
+            dense_vectors = await embedder.embed_passages([c.text for c in chunks])
 
             collection_name = f"kb_{kb_id}"
             stored_count = await store_chunks(
                 qdrant=qdrant,
                 collection_name=collection_name,
                 chunks=chunks,
-                embeddings={"dense": all_dense, "sparse": all_sparse},
+                dense_vectors=dense_vectors,
                 org_id=org_id,
                 kb_id=kb_id,
                 document_id=document_id,
@@ -284,6 +287,13 @@ async def run_ingestion(
             document.progress_message = None
             await db.commit()
         except Exception as exc:  # noqa: BLE001 — surface any ingestion failure onto the row
+            # store_chunks upserts in batches, so a failure partway through
+            # can leave some of this document's chunks behind — drop them so
+            # an errored document never shows up in search results.
+            try:
+                await delete_document_points(qdrant, kb_id, document_id)
+            except Exception:  # noqa: BLE001 — best effort; the original error matters more
+                logger.exception("Failed to clean up partial chunks for document %s", document_id)
             document.status = "error"
             document.progress_message = str(exc)
             await db.commit()

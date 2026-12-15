@@ -1,35 +1,39 @@
 """
-BGE-M3 embedder (local) + NVIDIA-hosted reranking NIM, constructed once at
-app startup and shared between ingestion and query-time embedding
-(build-spec.md §5.1, §9). The embedder itself lazy-loads its model weights on
-first use and unloads them again after a period of idleness — see
-EmbeddingService.IDLE_UNLOAD_SECONDS below. FlagEmbedding (embedding only) is
-not async-native — callers must wrap those calls in asyncio.to_thread(). The
-reranker is a hosted API call over httpx and is natively async — no
-to_thread needed.
+Hosted embedder (OpenRouter) + NVIDIA-hosted reranking NIM, constructed once
+at app startup and shared between ingestion and query-time embedding
+(build-spec.md §5.1, §9). Nothing runs locally: both are async HTTP calls
+over one shared httpx client, so no asyncio.to_thread is needed.
+
+The embedder only produces the *dense* vector. The *sparse* (BM25) vector is
+computed server-side by Qdrant Cloud Inference — callers hand Qdrant the raw
+text as models.Document(model=SPARSE_MODEL); see ingestion.py / retriever.py.
 """
 
-import ctypes
-import gc
+import asyncio
 import logging
-import threading
 import time
 
 import httpx
-from FlagEmbedding import BGEM3FlagModel
 
 logger = logging.getLogger(__name__)
 
-EMBED_BATCH_SIZE = 16
+OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
+# nvidia/nemotron-3.5-embed-1b returns 2048-dim vectors. If the embedding
+# model changes, this changes with it — and every KB collection must be
+# recreated and re-ingested (scripts/reindex_all.py), since vectors from two
+# different models aren't comparable.
+DENSE_DIM = 2048
+# 64 inputs per request was verified to work against the free endpoint; larger
+# batches mean fewer requests against OpenRouter's per-minute free-tier limit.
+EMBED_BATCH_SIZE = 64
+# Free-tier OpenRouter models are rate-limited (429) and occasionally
+# overloaded (5xx); retry those with backoff rather than failing an ingestion.
+EMBED_MAX_RETRIES = 5
+EMBED_RETRY_BASE_SECONDS = 2.0
+EMBED_RETRY_MAX_SECONDS = 60.0
 
-# This deployment is checked rarely (demo, not sustained production traffic),
-# and BGE-M3 holds ~3GB resident once loaded — not worth paying that
-# footprint 24/7 for occasional use. The model loads lazily on first use
-# instead of at process startup, and idle_unload() (called periodically from
-# main.py's lifespan) drops it again after a stretch of no requests, trading
-# a few seconds of reload latency on the next request after idle for a low
-# baseline RSS the rest of the time.
-IDLE_UNLOAD_SECONDS = 15 * 60
+# BM25 sparse vectors, computed inside the Qdrant Cloud cluster.
+SPARSE_MODEL = "qdrant/bm25"
 
 # Endpoint is model-specific on NVIDIA's hosted NIM. The generic
 # .../nvidia/reranking route (and every nv-rerank-qa-mistral-4b* / older
@@ -42,54 +46,97 @@ NVIDIA_RERANK_ENDPOINT = (
 NVIDIA_RERANK_BATCH_SIZE = 32
 
 
+class EmbeddingError(RuntimeError):
+    pass
+
+
 class EmbeddingService:
-    """Wraps BGE-M3 for dense + sparse embedding of both ingestion chunks and
-    queries. Loaded lazily and unloaded again after idle — see
-    IDLE_UNLOAD_SECONDS above. _lock guards load/unload since embed_batch runs
-    off the event loop via asyncio.to_thread (retriever.py, ingestion.py), so
-    a request thread and the idle-unload background task can race."""
+    """Dense embeddings via OpenRouter's OpenAI-compatible /embeddings API.
 
-    def __init__(self):
-        self._model: BGEM3FlagModel | None = None
-        self._lock = threading.Lock()
-        self._last_used = time.monotonic()
+    The Nemotron embedder is asymmetric: input_type "passage" for document
+    chunks, "query" for user questions. Omitting input_type was verified to
+    behave like "query", so passages must set it explicitly or retrieval
+    quality drops."""
 
-    def _ensure_loaded(self) -> BGEM3FlagModel:
-        with self._lock:
-            if self._model is None:
-                logger.info("Loading BGE-M3 (first use or reload after idle unload)")
-                self._model = BGEM3FlagModel("BAAI/bge-m3", use_fp16=True)
-            self._last_used = time.monotonic()
-            return self._model
+    def __init__(self, http_client: httpx.AsyncClient, api_key: str, model: str):
+        self._http = http_client
+        self._api_key = api_key
+        self._model = model
 
-    def embed_batch(self, texts: list[str], batch_size: int = EMBED_BATCH_SIZE) -> dict:
-        model = self._ensure_loaded()
-        out = model.encode(
-            texts,
-            batch_size=batch_size,
-            return_dense=True,
-            return_sparse=True,
-            return_colbert_vecs=False,  # skipped for MVP, see build-spec.md §6
-        )
-        return {"dense": out["dense_vecs"], "sparse": out["lexical_weights"]}
+    async def _embed(self, texts: list[str], input_type: str) -> list[list[float]]:
+        body = {"model": self._model, "input": texts, "input_type": input_type}
+        headers = {"Authorization": f"Bearer {self._api_key}"}
 
-    def embed_query(self, query: str) -> dict:
-        result = self.embed_batch([query], batch_size=1)
-        return {"dense": result["dense"][0], "sparse": result["sparse"][0]}
+        for attempt in range(EMBED_MAX_RETRIES + 1):
+            response = await self._http.post(
+                OPENROUTER_EMBEDDINGS_URL, headers=headers, json=body, timeout=120.0
+            )
+            if response.status_code == 429 and _is_quota_exhausted(response):
+                # Free-tier daily quota (resets at 00:00 UTC) — backing off for
+                # seconds can't help, so fail fast with the provider's message.
+                raise EmbeddingError(f"Embedding quota exhausted: {_error_message(response)}")
+            retryable = response.status_code == 429 or response.status_code >= 500
+            if retryable and attempt < EMBED_MAX_RETRIES:
+                delay = _retry_delay(response, attempt)
+                logger.warning(
+                    "Embedding request got HTTP %s; retrying in %.1fs (attempt %d/%d)",
+                    response.status_code, delay, attempt + 1, EMBED_MAX_RETRIES,
+                )
+                await asyncio.sleep(delay)
+                continue
+            response.raise_for_status()
 
-    def idle_unload(self) -> bool:
-        """Drops the model if idle past IDLE_UNLOAD_SECONDS. Safe to call
-        concurrently with an in-flight embed_batch: clearing self._model here
-        doesn't affect a call already holding its own reference via the local
-        `model` variable in _ensure_loaded/embed_batch — Python's refcounting
-        keeps that object alive until the in-flight call finishes with it.
-        Returns True if it actually unloaded something, for logging."""
-        with self._lock:
-            if self._model is not None and time.monotonic() - self._last_used > IDLE_UNLOAD_SECONDS:
-                self._model = None
-                gc.collect()
-                return True
+            payload = response.json()
+            # OpenRouter can return 200 with an error object instead of data
+            # (e.g. upstream provider failure) — surface it rather than KeyError.
+            if "data" not in payload:
+                raise EmbeddingError(f"Embedding API returned no data: {payload.get('error', payload)}")
+            data = sorted(payload["data"], key=lambda d: d["index"])
+            if len(data) != len(texts):
+                raise EmbeddingError(f"Embedding API returned {len(data)} vectors for {len(texts)} inputs")
+            return [d["embedding"] for d in data]
+
+        raise EmbeddingError("Embedding retries exhausted")  # unreachable: last attempt raises above
+
+    async def embed_passages(self, texts: list[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), EMBED_BATCH_SIZE):
+            vectors.extend(await self._embed(texts[start : start + EMBED_BATCH_SIZE], "passage"))
+        return vectors
+
+    async def embed_query(self, query: str) -> list[float]:
+        return (await self._embed([query], "query"))[0]
+
+
+def _is_quota_exhausted(response: httpx.Response) -> bool:
+    """True for OpenRouter's daily free-model quota (50/day without credits,
+    1000/day with), as opposed to a short-lived per-minute limit worth
+    retrying. Its X-RateLimit-Reset is an epoch-ms timestamp; anything
+    further out than our longest backoff is treated as non-retryable."""
+    reset = response.headers.get("x-ratelimit-reset")
+    if response.headers.get("x-ratelimit-remaining") != "0" or not reset:
         return False
+    try:
+        return float(reset) / 1000 - time.time() > EMBED_RETRY_MAX_SECONDS
+    except ValueError:
+        return False
+
+
+def _error_message(response: httpx.Response) -> str:
+    try:
+        return response.json()["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        return response.text[:300]
+
+
+def _retry_delay(response: httpx.Response, attempt: int) -> float:
+    retry_after = response.headers.get("retry-after")
+    if retry_after:
+        try:
+            return min(float(retry_after), EMBED_RETRY_MAX_SECONDS)
+        except ValueError:
+            pass
+    return min(EMBED_RETRY_BASE_SECONDS * (2**attempt), EMBED_RETRY_MAX_SECONDS)
 
 
 class RerankerService:
@@ -138,6 +185,13 @@ class ModelSingletons:
     """Holds the process-wide embedder/reranker instances. Instantiated once
     in FastAPI's lifespan and stored on app.state — never per-request."""
 
-    def __init__(self, http_client: httpx.AsyncClient, nvidia_api_key: str, nvidia_rerank_model: str):
-        self.embedder = EmbeddingService()
+    def __init__(
+        self,
+        http_client: httpx.AsyncClient,
+        openrouter_api_key: str,
+        openrouter_embed_model: str,
+        nvidia_api_key: str,
+        nvidia_rerank_model: str,
+    ):
+        self.embedder = EmbeddingService(http_client, openrouter_api_key, openrouter_embed_model)
         self.reranker = RerankerService(http_client, nvidia_api_key, nvidia_rerank_model)

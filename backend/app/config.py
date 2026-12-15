@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     # <think> reasoning straight into content.
     groq_model: str = "openai/gpt-oss-120b"
 
+    # Dense embeddings via OpenRouter. The sparse (BM25) half of hybrid search
+    # is computed by Qdrant Cloud Inference, so there's no setting for it here.
+    # Changing the embed model means recreating every KB collection
+    # (scripts/reindex_all.py) — and updating DENSE_DIM in model_singletons.py
+    # if the new model's vector size differs.
+    openrouter_api_key: str
+    openrouter_embed_model: str = "nvidia/nemotron-3.5-embed-1b:free"
+
     nvidia_api_key: str
     # nv-rerank-qa-mistral-4b was deprecated/removed by NVIDIA on 2026-08-24;
     # llama-nemotron-rerank-vl-1b-v2 is the current hosted reranking NIM. The

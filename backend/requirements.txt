@@ -19,8 +19,8 @@ slowapi>=0.1.9
 # Supabase Storage
 supabase>=2.9
 
-# Vector DB
-qdrant-client>=1.11
+# Vector DB — >=1.18 for cloud_inference=True (server-side BM25), tested on 1.18
+qdrant-client>=1.18
 
 # Ingestion (LlamaIndex)
 llama-index-core>=0.11
@@ -37,14 +37,9 @@ pypdf>=4.3
 pytesseract>=0.3.13
 pymupdf>=1.24
 
-# Embedding (BGE-M3, local)
-# transformers pinned <5 — FlagEmbedding's reranker path calls
-# tokenizer.prepare_for_model(), which transformers 5.x removed.
-FlagEmbedding>=1.3
-torch>=2.3
-transformers>=4.44,<5
-
-# Reranking — NVIDIA-hosted NeMo Retriever reranking NIM, called over HTTP
+# Embedding + reranking — both hosted, called over HTTP (no local models):
+# dense embeddings via OpenRouter, reranking via NVIDIA's NeMo Retriever NIM.
+# BM25 sparse vectors are computed by Qdrant Cloud Inference.
 httpx>=0.27
 
 # Retrieval/generation orchestration
