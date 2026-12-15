@@ -9,18 +9,26 @@ BackgroundTask and track progress on the `documents` row (build-spec.md §5.1).
 import asyncio
 import io
 import logging
+import os
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-import pymupdf
-import pytesseract
-from llama_index.core.node_parser import SentenceSplitter
-from llama_index.readers.file import PDFReader
-from PIL import Image
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import (
+# llama-index's SentenceSplitter loads tiktoken's cl100k_base encoding on
+# first use and, by default, caches the download inside its own package dir —
+# read-only on Vercel. Point the cache at the temp dir instead (must be set
+# before llama_index is imported/used; setdefault keeps any explicit value).
+os.environ.setdefault("TIKTOKEN_CACHE_DIR", os.path.join(tempfile.gettempdir(), "tiktoken_cache"))
+
+import pymupdf  # noqa: E402
+import pytesseract  # noqa: E402
+from llama_index.core.node_parser import SentenceSplitter  # noqa: E402
+from llama_index.readers.file import PDFReader  # noqa: E402
+from PIL import Image  # noqa: E402
+from qdrant_client import AsyncQdrantClient  # noqa: E402
+from qdrant_client.models import (  # noqa: E402
     Distance,
     Document as QdrantDocument,
     FieldCondition,
@@ -33,11 +41,11 @@ from qdrant_client.models import (
     VectorParams,
 )
 
-from app.config import get_settings
-from app.db.base import async_session_factory
-from app.db.models import Document
-from app.services import storage
-from app.services.model_singletons import DENSE_DIM, SPARSE_MODEL, EmbeddingService
+from app.config import get_settings  # noqa: E402
+from app.db.base import async_session_factory  # noqa: E402
+from app.db.models import Document  # noqa: E402
+from app.services import storage  # noqa: E402
+from app.services.model_singletons import DENSE_DIM, SPARSE_MODEL, EmbeddingService  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +74,13 @@ OCR_MIN_IMAGE_TEXT_CHARS = 3
 _tesseract_cmd = get_settings().tesseract_cmd
 if _tesseract_cmd:
     pytesseract.pytesseract.tesseract_cmd = _tesseract_cmd
+
+# The Tesseract binary isn't available on Vercel's runtime, so OCR is
+# optional: without it, image-only pages contribute no text instead of
+# failing the whole ingestion.
+OCR_AVAILABLE = shutil.which(_tesseract_cmd or "tesseract") is not None
+if not OCR_AVAILABLE:
+    logger.warning("Tesseract not found; OCR fallback for image-only PDF content is disabled")
 
 
 async def create_kb_collection(qdrant: AsyncQdrantClient, kb_id: uuid.UUID) -> str:
@@ -147,6 +162,9 @@ def _parse_pdf(content: bytes) -> str:
     try:
         docs = PDFReader().load_data(file=tmp_path)
         pages = [d.text for d in docs]
+
+        if not OCR_AVAILABLE:
+            return "\n\n".join(pages)
 
         with pymupdf.open(tmp_path) as pdf:
             for i, text in enumerate(pages):

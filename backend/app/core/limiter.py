@@ -2,7 +2,16 @@ from fastapi import Request
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
-limiter = Limiter(key_func=get_remote_address)
+
+def client_ip(request: Request) -> str:
+    """Behind Vercel's proxy, request.client.host isn't the end user, so every
+    caller would share one rate-limit bucket. Vercel sets x-real-ip to the
+    client's address (overwriting any client-supplied value); fall back to
+    the socket address for local runs, where the header is absent."""
+    return request.headers.get("x-real-ip") or get_remote_address(request)
+
+
+limiter = Limiter(key_func=client_ip)
 
 
 def user_key(request: Request) -> str:

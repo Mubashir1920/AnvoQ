@@ -1,0 +1,9 @@
+# Keep the deployment bundle to runtime code only (Python has no
+# tree-shaking on Vercel; the 500 MB limit counts everything uploaded).
+.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example

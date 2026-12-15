@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,7 +29,6 @@ async def _get_kb_or_404(org_id: uuid.UUID, kb_id: uuid.UUID, db: AsyncSession) 
 async def upload_document(
     org_id: uuid.UUID,
     kb_id: uuid.UUID,
-    background_tasks: BackgroundTasks,
     file: UploadFile,
     _: OrgMember = Depends(require_role("org_admin")),
     db: AsyncSession = Depends(get_db),
@@ -58,8 +57,12 @@ async def upload_document(
     await db.commit()
     await db.refresh(document)
 
-    background_tasks.add_task(
-        run_ingestion,
+    # Ingested inline rather than as a BackgroundTask: on Vercel's serverless
+    # runtime, work scheduled after the response is sent isn't guaranteed to
+    # run to completion. The request now returns once the document is
+    # ready (or errored) — run_ingestion records failures on the row itself
+    # rather than raising.
+    await run_ingestion(
         qdrant=get_qdrant_client(),
         embedder=embedder,
         document_id=document.id,
@@ -69,6 +72,9 @@ async def upload_document(
         file_path=document.file_path,
         file_type=document.file_type,
     )
+    # run_ingestion updated the row through its own session — reload it so the
+    # response carries the final status/chunk_count.
+    await db.refresh(document)
 
     return document
 
