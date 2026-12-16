@@ -34,11 +34,9 @@ class Settings(BaseSettings):
     openrouter_api_key: str
     openrouter_embed_model: str = "nvidia/nemotron-3.5-embed-1b:free"
 
-    nvidia_api_key: str
-    # nv-rerank-qa-mistral-4b was deprecated/removed by NVIDIA on 2026-08-24;
-    # llama-nemotron-rerank-vl-1b-v2 is the current hosted reranking NIM. The
-    # "nvidia/" prefix is required — the bare name 404s ("Unknown model").
-    nvidia_rerank_model: str = "nvidia/llama-nemotron-rerank-vl-1b-v2"
+    # Reranker, also via OpenRouter (NVIDIA retired its hosted reranking NIMs).
+    # Changing it means recalibrating RERANK_SCORE_THRESHOLD in retriever.py.
+    openrouter_rerank_model: str = "nvidia/nemotron-3.5-rerank-8b:free"
 
     session_expire_minutes: int = 1440
 

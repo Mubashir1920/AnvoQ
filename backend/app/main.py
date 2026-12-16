@@ -20,16 +20,15 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # One HTTP client shared for the process lifetime, for connection pooling
-    # against both hosted model APIs (OpenRouter embeddings, NVIDIA reranking
-    # NIM). No model weights are loaded in-process.
+    # against the hosted model APIs (OpenRouter embeddings + reranking). No
+    # model weights are loaded in-process.
     settings = get_settings()
     http_client = httpx.AsyncClient(timeout=30.0)
     app.state.models = ModelSingletons(
         http_client,
         openrouter_api_key=settings.openrouter_api_key,
         openrouter_embed_model=settings.openrouter_embed_model,
-        nvidia_api_key=settings.nvidia_api_key,
-        nvidia_rerank_model=settings.nvidia_rerank_model,
+        openrouter_rerank_model=settings.openrouter_rerank_model,
     )
     yield
     await http_client.aclose()

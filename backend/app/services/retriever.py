@@ -23,24 +23,23 @@ from app.services.model_singletons import SPARSE_MODEL, EmbeddingService, Rerank
 
 PER_KB_TOP_K = 10
 FINAL_TOP_N = 10
-# The reranker (NVIDIA llama-nemotron-rerank-vl-1b-v2) returns a raw
-# cross-encoder logit — NOT a calibrated probability. A sigmoid(logit) > 0.5
-# cutoff is wrong: genuinely relevant chunks routinely score negative
-# depending on query phrasing, so that cutoff silently drops correct answers.
+# Chunks scoring below this are dropped as irrelevant, so a question the KBs
+# don't cover gets no context (and an "I don't know") instead of loosely
+# related chunks. The reranker (OpenRouter nvidia/nemotron-3.5-rerank-8b)
+# returns a relevance_score in 0..1, but its scale is heavily compressed —
+# 0.5 would drop everything.
 #
-# This model's logit scale is much more compressed than the old
-# nv-rerank-qa-mistral-4b it replaced (that one spread roughly -22..+5, so its
-# threshold was -6.0). Calibrated across a set of HR-policy-style queries
-# against a labelled pool: genuinely relevant chunks — even loosely phrased —
-# land at roughly -3 or above (observed min -2.8), while off-topic / wrong-KB
-# chunks land at -5.3 or below (observed -5.3 to -8.2). -4.0 sits in that gap
-# with margin on both sides.
-#
-# NOTE: calibrated on synthetic HR-style pairs, not the live KBs. Recalibrate
-# against real queries/KBs if this lets too much or too little through, and
-# re-check entirely if the reranker model changes — this number is specific to
-# one model's score distribution, not a universal constant.
-RERANK_SCORE_THRESHOLD = -4.0
+# Calibrated 2026-12-16 against the live "Company Wide Policies and
+# Procedures" KB (hybrid search top-10, then rerank):
+#   - on-topic questions: the answering chunk scored 0.10-0.17, supporting
+#     chunks 0.05-0.07
+#   - off-topic / not-in-KB questions (leave, resignation, dress code, capital
+#     of France, baking): best chunk scored 0.024-0.051
+# 0.06 sits above every off-topic score seen while keeping every answering
+# chunk. The gap is narrow (0.051 vs 0.06), so recalibrate if real queries
+# show too much or too little getting through — and re-check entirely if the
+# reranker model changes: this number is specific to one model's scores.
+RERANK_SCORE_THRESHOLD = 0.06
 
 
 @dataclass
@@ -111,8 +110,8 @@ class KBSearcher:
 class MultiKBRetriever:
     """Fans out across KBs, pools, reranks, returns final context.
     embedder/reranker are the shared app-startup singletons; both are native
-    async HTTP calls to hosted APIs (OpenRouter embeddings, NVIDIA's reranking
-    NIM), so they're awaited directly."""
+    async HTTP calls to hosted APIs (OpenRouter embeddings and reranking),
+    so they're awaited directly."""
 
     def __init__(
         self,
@@ -145,8 +144,8 @@ class MultiKBRetriever:
         # including weak, off-topic matches from a KB that just doesn't have
         # the answer.
         scores = await self.reranker.compute_scores(query, [c.text for c in pooled])
-        for chunk, logit in zip(pooled, scores):
-            chunk.score = logit
+        for chunk, score in zip(pooled, scores):
+            chunk.score = score
 
         pooled.sort(key=lambda c: c.score, reverse=True)
         relevant = [c for c in pooled if c.score >= RERANK_SCORE_THRESHOLD]
